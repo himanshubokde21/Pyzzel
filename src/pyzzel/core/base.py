@@ -2,6 +2,7 @@
 
 from pyzzel.core.column import Column, Labeled, _VersionColumn
 from pyzzel.core.query import Query, _validate_condition_columns
+from pyzzel.sql.aggregates import Aggregate
 from pyzzel.core.types import BigInteger, Integer, SmallInteger
 from pyzzel.errors import ModelDefinitionError, NotFound, PyzzelError, QueryError, VersionConflict
 from pyzzel import pool
@@ -329,6 +330,8 @@ class Base:
             )
         if any(not isinstance(condition, Condition) for condition in conditions):
             raise TypeError(f"{method}() arguments must be conditions")
+        if any(condition.has_aggregate for condition in conditions):
+            raise QueryError("use having() for aggregates")
         _validate_condition_columns(cls, conditions)
         return and_(*conditions)
 
@@ -384,6 +387,8 @@ class Base:
     @classmethod
     def select(cls, *columns) -> Query:
         for column in columns:
+            if isinstance(column, Aggregate):
+                continue
             if isinstance(column, Labeled):
                 if not isinstance(column.column, Column):
                     raise TypeError("select() accepts Columns or labeled Columns")

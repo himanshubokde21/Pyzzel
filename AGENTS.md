@@ -76,6 +76,10 @@ Pyzzel is a lightweight Python ORM for PostgreSQL only. Do not add MongoDB or su
 - `select()` returns plain rows only; objects come from `get()`.
 - The `max_rows` guard is applied in `Query.all()`.
 - `in_()` sends one array parameter and does not sort.
+- Aggregates are built with `func.count/sum/avg/min/max`; aliases use `.label()`.
+- Grouped queries require selected and ordered plain columns to appear in `group_by()`.
+- Aggregate predicates belong in `having()`; aggregate values remain parameterized.
+- Keep aggregate SQL and validation covered by no-database and PostgreSQL tests.
 
 ## Bulk and conditional writes
 - `create_many()` uses bounded multi-row `INSERT ... RETURNING` statements inside `_run_tx`; rows with no explicit fields use sequential `execute()` calls.
@@ -95,10 +99,10 @@ Pyzzel is a lightweight Python ORM for PostgreSQL only. Do not add MongoDB or su
 - Relations load only when explicitly requested; model objects get no relation attributes.
 
 ## Joins
-- Each model owns copies of its `Column` objects, and each has a `.table` name.
-- Conditions render qualified names only when the query includes a join.
-- Join ON clauses come from declared foreign keys.
-- Query column validation is deferred until the statement is built or run.
+- Joins support inner, left, right, and full directions; `on=` accepts a foreign-key column or non-aggregate condition.
+- Use `alias(Model, "name")` for self-joins and repeated references; aliases have cached cloned columns.
+- Column comparisons work in `where()` and `on=`; validate each referenced model or alias against the query.
+- Many-to-many queries use two ordinary joins through a link model; joins cannot combine with `with_()`.
 
 ## Migrations
 - Migrations live in `pyzzel/migrate` and are never imported by the core.

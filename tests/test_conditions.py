@@ -102,8 +102,10 @@ def test_and_or_helpers_and_truth_testing(models):
 
 def test_column_operator_errors_and_hashing(models):
     User = models
-    with pytest.raises(TypeError, match="Comparing two columns is not supported yet"):
-        User.age == User.id
+    compared = User.age == User.id
+    assert compared.render() == ('"age" = "id"', ())
+    assert compared.columns() == [("condition_users", "age"), ("condition_users", "id")]
+    assert compared.has_aggregate is False
     with pytest.raises(TypeError, match=r"Use & \| ~"):
         18 < User.age < 30
     columns = {User.age: "age", User.id: "id"}

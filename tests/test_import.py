@@ -5,7 +5,7 @@ import sys
 def test_package_import_and_version():
     import pyzzel
 
-    assert pyzzel.__version__ == "0.0.1"
+    assert pyzzel.__version__ == "1.0.0"
 
 
 def test_package_modules_are_importable():

@@ -6,7 +6,7 @@ from typing import NamedTuple
 from pyzzel.core.types import ColumnType, Integer
 from pyzzel.errors import ModelDefinitionError, QueryError
 from pyzzel.sql.builder import ColumnSpec, check_default_expression, quote_ident
-from pyzzel.sql.conditions import Comparison, InList, NullCheck, OrderBy, Pattern
+from pyzzel.sql.conditions import ColumnCompare, Comparison, InList, NullCheck, OrderBy, Pattern
 
 
 _FOREIGN_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}\.[A-Za-z_][A-Za-z0-9_]{0,62}$")
@@ -143,7 +143,7 @@ class Column:
 
     def _compare(self, operator, other):
         if isinstance(other, Column):
-            raise TypeError("Comparing two columns is not supported yet")
+            return ColumnCompare(self, operator, other)
         return Comparison(self.name, operator, self.to_db(other), self.table)
 
     def to_db(self, value):

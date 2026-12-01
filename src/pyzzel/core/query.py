@@ -3,10 +3,11 @@
 from collections import namedtuple
 
 from pyzzel.core.column import Column, Labeled
+from pyzzel.sql.aggregates import Aggregate
 from pyzzel.errors import QueryError, TooManyRowsError
 from pyzzel.sql import (
     ColumnRef, Condition, Join, OrderBy, and_, count as build_count,
-    select as build_select,
+    quote_ident, select as build_select,
 )
 
 
@@ -17,8 +18,8 @@ _UNSET = object()
 def _validate_condition_columns(models, conditions, main_model=None):
     if not isinstance(models, (tuple, list)):
         models = (models,)
-    by_table = {model.__tablename__: model for model in models}
-    main_table = main_model.__tablename__ if main_model is not None else models[0].__tablename__
+    by_table = {_model_name(model): _underlying_model(model) for model in models}
+    main_table = _model_name(main_model if main_model is not None else models[0])
     for condition in conditions:
         for table, name in condition.columns():
             table = table or main_table
@@ -35,6 +36,58 @@ def _validate_condition_columns(models, conditions, main_model=None):
                 raise QueryError(f"Unknown column {table}.{name} for {model.__name__}")
 
 
+def _underlying_model(model):
+    return model._alias_model if isinstance(model, _ModelAlias) else model
+
+
+def _model_name(model):
+    return model._alias_name if isinstance(model, _ModelAlias) else model.__tablename__
+
+
+def _column_for(model, name):
+    return getattr(model, name) if isinstance(model, _ModelAlias) else model._all_columns[name]
+
+
+def _owns_column(model, column):
+    if isinstance(model, _ModelAlias):
+        return model._column_cache.get(column.name) is column
+    return model._all_columns.get(column.name) is column
+
+
+class _ModelAlias:
+    __slots__ = ("_alias_model", "_alias_name", "_column_cache")
+
+    def __init__(self, model, name):
+        object.__setattr__(self, "_alias_model", model)
+        object.__setattr__(self, "_alias_name", name)
+        object.__setattr__(self, "_column_cache", {})
+
+    def __getattr__(self, name):
+        if name not in self._alias_model._all_columns:
+            raise AttributeError(name)
+        column = self._column_cache.get(name)
+        if column is None:
+            column = self._alias_model._all_columns[name]._clone()
+            column.table = self._alias_name
+            self._column_cache[name] = column
+        return column
+
+
+def alias(model, name):
+    """Create a validated table alias for a model used in a join."""
+    from pyzzel import Base
+
+    if not isinstance(model, type) or not issubclass(model, Base):
+        raise QueryError("alias() needs a registered model class")
+    if Base._registry.get(getattr(model, "__tablename__", None)) is not model:
+        raise QueryError("alias() needs a registered model class")
+    try:
+        quote_ident(name)
+    except ValueError as error:
+        raise QueryError(f"Invalid table alias: {error}") from error
+    return _ModelAlias(model, name)
+
+
 def _row_type(names):
     row_type = _row_types.get(names)
     if row_type is None:
@@ -49,11 +102,13 @@ class Query:
     __slots__ = (
         "model", "selected", "condition", "ordering", "_limit", "_offset",
         "_unlimited", "relations", "models", "joins", "_distinct",
+        "grouping", "having_condition", "_model_map",
     )
 
     def __init__(
         self, model, selected=(), condition=None, ordering=(), limit=None,
         offset=None, unlimited=False, relations=(), models=None, joins=(), distinct=False,
+        grouping=(), having=None,
     ):
         object.__setattr__(self, "model", model)
         object.__setattr__(self, "selected", tuple(selected))
@@ -66,6 +121,12 @@ class Query:
         object.__setattr__(self, "models", tuple(models or (model,)))
         object.__setattr__(self, "joins", tuple(joins))
         object.__setattr__(self, "_distinct", distinct)
+        object.__setattr__(self, "grouping", tuple(grouping))
+        object.__setattr__(self, "having_condition", having)
+        object.__setattr__(self, "_model_map", {
+            _model_name(reference): _underlying_model(reference)
+            for reference in (models or (model,))
+        })
 
     def __setattr__(self, name, value):
         raise AttributeError("Query objects are immutable")
@@ -74,6 +135,7 @@ class Query:
         self, *, condition=_UNSET, ordering=_UNSET, limit=_UNSET, offset=_UNSET,
         unlimited=_UNSET, relations=_UNSET, models=_UNSET, joins=_UNSET,
         distinct=_UNSET,
+        grouping=_UNSET, having_condition=_UNSET,
     ):
         return Query(
             self.model,
@@ -87,11 +149,20 @@ class Query:
             self.models if models is _UNSET else models,
             self.joins if joins is _UNSET else joins,
             self._distinct if distinct is _UNSET else distinct,
+            self.grouping if grouping is _UNSET else grouping,
+            self.having_condition if having_condition is _UNSET else having_condition,
         )
 
     def with_(self, **relations):
         """Return a query that loads explicitly named one-level relations."""
         from pyzzel import Base
+
+        if (
+            self.grouping
+            or any(isinstance(item, Aggregate) for item in self.selected)
+            or (self.having_condition is not None and self.having_condition.has_aggregate)
+        ):
+            raise QueryError("with_() cannot be combined with group_by() or aggregates")
 
         if self.joins:
             raise QueryError("with_() cannot be combined with joins")
@@ -142,46 +213,89 @@ class Query:
     def left_join(self, model, on=None):
         return self._join(model, "LEFT", on)
 
+    def right_join(self, model, on=None):
+        return self._join(model, "RIGHT", on)
+
+    def full_join(self, model, on=None):
+        return self._join(model, "FULL", on)
+
     def _join(self, model, kind, on):
         from pyzzel import Base
 
-        if not isinstance(model, type) or not issubclass(model, Base):
+        target = _underlying_model(model) if isinstance(model, _ModelAlias) else model
+        if not isinstance(target, type) or not issubclass(target, Base):
             raise QueryError("join() needs a registered model class")
-        if Base._registry.get(getattr(model, "__tablename__", None)) is not model:
+        if Base._registry.get(getattr(target, "__tablename__", None)) is not target:
             raise QueryError("join() needs a registered model class")
-        if model in self.models:
-            raise QueryError(f"Model {model.__name__} is already in this query (self-joins are not supported)")
         if self.relations:
             raise QueryError("joins cannot be combined with with_()")
+        target_name = _model_name(model)
+        existing_names = {_model_name(item) for item in self.models}
+        if not isinstance(model, _ModelAlias) and any(
+            _underlying_model(item) is target for item in self.models
+        ):
+            raise QueryError(
+                f"Model {target.__name__} is already in this query; use alias({target.__name__}, \"name\")"
+            )
+        if target_name in existing_names:
+            raise QueryError(f"Table or alias {target_name!r} is already in this query")
 
-        existing_tables = {item.__tablename__ for item in self.models}
         candidates = []
-        for column in model._columns.values():
+        automatic_candidates = []
+        for column in target._columns.values():
             if column.foreign_key:
                 parent_table, parent_column = column.foreign_key.split(".")
-                if parent_table in existing_tables:
-                    candidates.append((column, model.__tablename__, column.name, parent_table, parent_column))
+                for existing in self.models:
+                    if parent_table == _underlying_model(existing).__tablename__:
+                        candidate = (
+                            _column_for(model, column.name), target_name, column.name,
+                            _model_name(existing), parent_column,
+                        )
+                        candidates.append(candidate)
+                        if parent_table != target.__tablename__:
+                            automatic_candidates.append(candidate)
         for existing in self.models:
-            for column in existing._columns.values():
+            existing_model = _underlying_model(existing)
+            for column in existing_model._columns.values():
                 if column.foreign_key:
                     parent_table, parent_column = column.foreign_key.split(".")
-                    if parent_table == model.__tablename__:
-                        candidates.append((column, existing.__tablename__, column.name,
-                                           parent_table, parent_column))
+                    if parent_table == target.__tablename__:
+                        candidate = (
+                            _column_for(existing, column.name), _model_name(existing),
+                            column.name, target_name, parent_column,
+                        )
+                        candidates.append(candidate)
+                        automatic_candidates.append(candidate)
 
+        condition = None
         if on is not None:
-            candidate = next((item for item in candidates if item[0] is on), None)
-            if not isinstance(on, Column) or on.foreign_key is None or candidate is None:
-                raise QueryError("on= must be a foreign-key column linking the joined model to this query")
-            candidates = [candidate]
-        elif not candidates:
-            existing_names = ", ".join(item.__name__ for item in self.models)
-            raise QueryError(f"no foreign key links {existing_names} and {model.__name__}")
-        elif len(candidates) > 1:
-            raise QueryError(f"Several foreign keys link this query and {model.__name__}; pass on=<foreign key column>")
+            if isinstance(on, Column):
+                candidate = next((item for item in candidates if item[0] is on), None)
+                if on.foreign_key is None or candidate is None:
+                    raise QueryError("on= must be a foreign-key column linking the joined model to this query")
+                candidates = [candidate]
+            elif isinstance(on, Condition):
+                if on.has_aggregate:
+                    raise QueryError("JOIN ON conditions cannot contain aggregates")
+                _validate_condition_columns(self.models + (model,), (on,), self.model)
+                condition = on
+                candidates = []
+            else:
+                raise QueryError("on= must be a foreign-key Column or a non-aggregate Condition")
+        else:
+            candidates = automatic_candidates
+        if on is None and not candidates:
+            existing_names = ", ".join(_underlying_model(item).__name__ for item in self.models)
+            raise QueryError(f"no foreign key links {existing_names} and {target.__name__}")
+        elif on is None and len(candidates) > 1:
+            raise QueryError(f"Several foreign keys link this query and {target.__name__}; pass on=")
 
-        _, left_table, left_column, right_table, right_column = candidates[0]
-        join = Join(kind, model.__tablename__, left_table, left_column, right_table, right_column)
+        if candidates:
+            _, left_table, left_column, right_table, right_column = candidates[0]
+        else:
+            left_table = left_column = right_table = right_column = None
+        join = Join(kind, target.__tablename__, left_table, left_column, right_table,
+                    right_column, target_name if isinstance(model, _ModelAlias) else None, condition)
         return self._new(models=self.models + (model,), joins=self.joins + (join,))
 
     def distinct(self):
@@ -191,9 +305,24 @@ class Query:
         if not conditions or any(not isinstance(condition, Condition) for condition in conditions):
             raise TypeError("where() needs conditions such as User.age > 18")
         combined = and_(*conditions)
+        if combined.has_aggregate:
+            raise QueryError("use having() for aggregates")
         if self.condition is not None:
             combined = self.condition & combined
         return self._new(condition=combined)
+
+    def group_by(self, *columns):
+        if not columns or any(not isinstance(column, Column) for column in columns):
+            raise TypeError("group_by() needs one or more Columns")
+        return self._new(grouping=self.grouping + tuple(columns))
+
+    def having(self, *conditions):
+        if not conditions or any(not isinstance(condition, Condition) for condition in conditions):
+            raise TypeError("having() needs conditions")
+        combined = and_(*conditions)
+        if self.having_condition is not None:
+            combined = self.having_condition & combined
+        return self._new(having_condition=combined)
 
     def order_by(self, *items):
         additions = []
@@ -222,16 +351,33 @@ class Query:
     def _validated_parts(self):
         from pyzzel import Base
 
-        by_table = {model.__tablename__: model for model in self.models}
+        by_table = self._model_map
+        refs_by_table = {_model_name(model): model for model in self.models}
+        if not self.selected and self.grouping:
+            raise QueryError("select() must specify columns when using group_by() or aggregates")
         entries = []
         if self.selected:
             for selected in self.selected:
-                if isinstance(selected, Labeled):
+                if isinstance(selected, Aggregate):
+                    column, alias = selected, selected.name
+                elif isinstance(selected, Labeled):
                     column, alias = selected
                 else:
                     column, alias = selected, None
+                if isinstance(column, Aggregate):
+                    if column.column is not None:
+                        model = by_table.get(column.column.table)
+                        if model is None or not _owns_column(refs_by_table[column.column.table], column.column):
+                            _validate_condition_columns(self.models,
+                                (column.column.is_not_null(),), self.model)
+                        if model is not None and not _owns_column(refs_by_table[column.column.table], column.column):
+                            raise QueryError(
+                                f"Column {column.column.table}.{column.column.name} does not belong to {model.__name__}"
+                            )
+                    entries.append((column, alias))
+                    continue
                 if not isinstance(column, Column):
-                    raise QueryError("select() accepts Columns or labeled Columns")
+                    raise QueryError("select() accepts Columns, labeled Columns, or aggregates")
                 table = column.table
                 model = by_table.get(table)
                 if model is None:
@@ -240,7 +386,7 @@ class Query:
                     raise QueryError(
                         f"Unknown column {table}.{column.name} in this query; Join {label} first"
                     )
-                if model._all_columns.get(column.name) is not column:
+                if not _owns_column(refs_by_table[table], column):
                     raise QueryError(f"Column {table}.{column.name} does not belong to {model.__name__}")
                 entries.append((column, alias))
         else:
@@ -252,7 +398,41 @@ class Query:
 
         if self.condition is not None:
             _validate_condition_columns(self.models, (self.condition,), self.model)
+        if self.having_condition is not None:
+            _validate_condition_columns(self.models, (self.having_condition,), self.model)
+        group_keys = set()
+        for column in self.grouping:
+            table = column.table
+            model = by_table.get(table)
+            if model is None or not _owns_column(refs_by_table.get(table), column):
+                _validate_condition_columns(self.models, (column.is_not_null(),), self.model)
+            group_keys.add((table, column.name))
+        aggregate_query = (
+            bool(self.grouping)
+            or any(isinstance(column, Aggregate) for column, _ in entries)
+            or (self.having_condition is not None and self.having_condition.has_aggregate)
+        )
+        if aggregate_query:
+            if not self.selected:
+                raise QueryError("select() must specify columns when using group_by() or aggregates")
+            for column, _ in entries:
+                if isinstance(column, Column) and (column.table, column.name) not in group_keys:
+                    raise QueryError(
+                        f"column {column.table}.{column.name} must appear in group_by() or be used in an aggregate"
+                    )
         for item in self.ordering:
+            if isinstance(item.column, Aggregate):
+                aggregate = item.column
+                if aggregate.column is not None:
+                    model = by_table.get(aggregate.column.table)
+                    if model is None or not _owns_column(refs_by_table[aggregate.column.table], aggregate.column):
+                        _validate_condition_columns(self.models,
+                            (aggregate.column.is_not_null(),), self.model)
+                    if model is not None and not _owns_column(refs_by_table[aggregate.column.table], aggregate.column):
+                        raise QueryError(
+                            f"Column {aggregate.column.table}.{aggregate.column.name} does not belong to {model.__name__}"
+                        )
+                continue
             table = item.table or self.model.__tablename__
             target = by_table.get(table)
             if target is None or item.column not in target._all_columns:
@@ -263,7 +443,10 @@ class Query:
                 raise QueryError(
                     f"Unknown column {table}.{item.column} in this query; Join {label} first"
                 )
-        refs = [ColumnRef(column.table, column.name, alias) for column, alias in entries]
+            if aggregate_query and (table, item.column) not in group_keys:
+                raise QueryError(f"ORDER BY column {table}.{item.column} must be grouped or aggregated")
+        refs = [column if isinstance(column, Aggregate) else ColumnRef(column.table, column.name, alias)
+                for column, alias in entries]
         return refs, names, entries
 
     def to_sql(self):
@@ -278,6 +461,8 @@ class Query:
             offset=self._offset,
             joins=self.joins,
             distinct=self._distinct,
+            group_by=[ColumnRef(column.table, column.name) for column in self.grouping],
+            having=self.having_condition,
         )
 
     def all(self):
@@ -296,6 +481,8 @@ class Query:
                 offset=self._offset,
                 joins=self.joins,
                 distinct=self._distinct,
+                group_by=[ColumnRef(column.table, column.name) for column in self.grouping],
+                having=self.having_condition,
             )
         rows = self.model.execute(statement.sql, statement.params)
         if guarded and len(rows) > max_rows:
@@ -351,6 +538,12 @@ class Query:
         return rows[0] if rows else None
 
     def count(self):
+        if (
+            self.grouping
+            or any(isinstance(item, Aggregate) for item in self.selected)
+            or (self.having_condition is not None and self.having_condition.has_aggregate)
+        ):
+            raise QueryError("count() cannot be combined with group_by() or aggregates")
         if self._distinct:
             raise QueryError("count() with distinct() is not supported yet")
         self._validated_parts()
