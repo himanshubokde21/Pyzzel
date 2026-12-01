@@ -22,6 +22,7 @@ from .builder import (
     delete_where,
 )
 from .conditions import Condition, OrderBy, and_, or_
+from .aggregates import Aggregate, func
 
 __all__ = [
     "Statement",
@@ -29,6 +30,8 @@ __all__ = [
     "ColumnRef",
     "Join",
     "Condition",
+    "Aggregate",
+    "func",
     "OrderBy",
     "and_",
     "or_",

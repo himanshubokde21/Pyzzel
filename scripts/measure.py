@@ -14,7 +14,7 @@ import threading
 import time
 import tracemalloc
 
-from pyzzel import Base, Boolean, Column, Integer, String, connect, disconnect
+from pyzzel import Base, Boolean, Column, Integer, String, connect, disconnect, func
 from pyzzel.sql import insert as build_insert
 from pyzzel.sql import select_by_pk as build_select_by_pk
 from pyzzel.sql import update as build_update
@@ -250,24 +250,111 @@ def measure_query_build_time():
         age = Column(Integer)
         active = Column(Boolean)
 
+    class Order(Base):
+        __tablename__ = "pyzzel_test_query_build_orders"
+        id = Column(Integer, primary_key=True)
+        user_id = Column(Integer, foreign_key="pyzzel_test_query_build.id")
+        amount = Column(Integer)
+
     query_builder = lambda: User.select(User.name, User.age).where(
         User.age > 18, User.active == True
     ).order_by(User.name).limit(10).to_sql()
+    aggregate_builder = lambda: User.select(
+        User.name, func.count(Order.id).label("orders")
+    ).left_join(Order).group_by(User.name).having(func.count(Order.id) > 2).to_sql()
     for _ in range(100):
         query_builder()
+        aggregate_builder()
     samples = []
+    aggregate_samples = []
     try:
         for _ in range(5):
             started = time.perf_counter()
             for _ in range(20_000):
                 query_builder()
             samples.append((time.perf_counter() - started) * 1_000_000 / 20_000)
+            started = time.perf_counter()
+            for _ in range(20_000):
+                aggregate_builder()
+            aggregate_samples.append((time.perf_counter() - started) * 1_000_000 / 20_000)
         markdown_table(
             ["Query build", "Median (microseconds/call, 20,000 calls)"],
-            [("select().where().order_by().limit().to_sql()", f"{statistics.median(samples):.3f}")],
+            [
+                ("select().where().order_by().limit().to_sql()", f"{statistics.median(samples):.3f}"),
+                ("aggregate example 3 group_by().having().to_sql()", f"{statistics.median(aggregate_samples):.3f}"),
+            ],
         )
     finally:
+        Base._registry.pop(Order.__tablename__, None)
         Base._registry.pop(User.__tablename__, None)
+
+
+def measure_aggregate_queries(url, iterations):
+    import psycopg
+
+    user_table = "pyzzel_test_measure_aggregate_users"
+
+    class User(Base):
+        __tablename__ = user_table
+        id = Column(Integer, primary_key=True)
+        category = Column(String, nullable=False)
+        amount = Column(Integer, nullable=False)
+
+    connected = False
+    plain = None
+    try:
+        connect(url)
+        connected = True
+        Base.execute(f'DROP TABLE IF EXISTS "{user_table}" CASCADE')
+        Base.create_tables()
+        ids = User.create_many([
+            {"category": f"group-{index % 10}", "amount": index % 100}
+            for index in range(1000)
+        ])
+        if len(ids) != 1000 or len(set(ids)) != 1000:
+            raise RuntimeError("aggregate measurement fixture did not return 1,000 unique IDs")
+        plain = psycopg.connect(url, autocommit=True)
+
+        def orm_aggregate(_):
+            return User.select(
+                User.category,
+                func.count().label("rows"),
+                func.sum(User.amount).label("amount"),
+            ).group_by(User.category).order_by(User.category).all()
+
+        def psycopg_aggregate(_):
+            return plain.execute(
+                f'SELECT "category", COUNT(*) AS "rows", SUM("amount") AS "amount" '
+                f'FROM "{user_table}" GROUP BY "category" ORDER BY "category"'
+            ).fetchall()
+
+        orm_result = orm_aggregate(None)
+        raw_result = psycopg_aggregate(None)
+        normalized_orm = [(row.category, row.rows, row.amount) for row in orm_result]
+        if normalized_orm != raw_result:
+            raise RuntimeError("Pyzzel and psycopg aggregate results differ")
+        results = [
+            ("Pyzzel grouped aggregate", timing_stats(orm_aggregate, iterations)),
+            ("psycopg grouped aggregate", timing_stats(psycopg_aggregate, iterations)),
+        ]
+        markdown_table(
+            ["1,000-row grouped aggregate", "Median (ms)", "p95 (ms)", "Min (ms)"],
+            [(label, f"{stats[0]:.3f}", f"{stats[1]:.3f}", f"{stats[2]:.3f}")
+             for label, stats in results],
+        )
+    finally:
+        try:
+            if plain is not None:
+                plain.close()
+        finally:
+            try:
+                if connected:
+                    try:
+                        Base.execute(f'DROP TABLE IF EXISTS "{user_table}" CASCADE')
+                    finally:
+                        disconnect()
+            finally:
+                Base._registry.pop(user_table, None)
 
 
 def timing_stats(action, iterations, before=None, after=None):
@@ -811,6 +898,8 @@ def main():
         measure_bulk_insert(args.url, args.bulk_rows)
         print("\n## Relation loading")
         measure_relations(args.url, args.iterations)
+        print("\n## Aggregate query")
+        measure_aggregate_queries(args.url, args.iterations)
 
 
 if __name__ == "__main__":

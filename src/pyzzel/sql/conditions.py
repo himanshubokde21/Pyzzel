@@ -12,6 +12,10 @@ class Condition:
     def columns(self) -> list[tuple[str | None, str]]:
         raise NotImplementedError
 
+    @property
+    def has_aggregate(self):
+        return False
+
     def __and__(self, other):
         if not isinstance(other, Condition):
             return NotImplemented
@@ -65,6 +69,26 @@ class Comparison(Condition):
 
     def columns(self):
         return [(self.table, self.name)]
+
+
+class ColumnCompare(Condition):
+    __slots__ = ("left", "operator", "right")
+    _operators = {"=", "<>", "<", "<=", ">", ">="}
+
+    def __init__(self, left, operator, right):
+        if operator not in self._operators:
+            raise ValueError(f"Unsupported comparison operator: {operator!r}")
+        self.left = left
+        self.operator = operator
+        self.right = right
+
+    def render(self, qualify=False):
+        left = _quote(self.left.name, self.left.table, qualify)
+        right = _quote(self.right.name, self.right.table, qualify)
+        return f"{left} {self.operator} {right}", ()
+
+    def columns(self):
+        return [(self.left.table, self.left.name), (self.right.table, self.right.name)]
 
 
 class InList(Condition):
@@ -135,6 +159,10 @@ class And(Condition):
     def columns(self):
         return [column for part in self.parts for column in part.columns()]
 
+    @property
+    def has_aggregate(self):
+        return any(part.has_aggregate for part in self.parts)
+
 
 class Or(Condition):
     __slots__ = ("parts",)
@@ -154,6 +182,10 @@ class Or(Condition):
     def columns(self):
         return [column for part in self.parts for column in part.columns()]
 
+    @property
+    def has_aggregate(self):
+        return any(part.has_aggregate for part in self.parts)
+
 
 class Not(Condition):
     __slots__ = ("condition",)
@@ -167,6 +199,10 @@ class Not(Condition):
 
     def columns(self):
         return self.condition.columns()
+
+    @property
+    def has_aggregate(self):
+        return self.condition.has_aggregate
 
 
 class OrderBy(NamedTuple):

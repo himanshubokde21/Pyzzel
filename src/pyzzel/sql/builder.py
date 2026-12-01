@@ -21,14 +21,17 @@ class ColumnRef(NamedTuple):
 
 
 class Join(namedtuple(
-    "Join", ("kind", "table", "left_table", "left_column", "right_table", "right_column")
+    "Join", ("kind", "table", "left_table", "left_column", "right_table", "right_column",
+             "alias", "condition"), defaults=(None, None)
 )):
     __slots__ = ()
 
-    def __new__(cls, kind, table, left_table, left_column, right_table, right_column):
-        if kind not in ("INNER", "LEFT"):
+    def __new__(cls, kind, table, left_table=None, left_column=None, right_table=None,
+                right_column=None, alias=None, condition=None):
+        if kind not in ("INNER", "LEFT", "RIGHT", "FULL"):
             raise ValueError(f"Invalid join kind: {kind!r}")
-        return super().__new__(cls, kind, table, left_table, left_column, right_table, right_column)
+        return super().__new__(cls, kind, table, left_table, left_column, right_table,
+                               right_column, alias, condition)
 
 
 class ColumnSpec(NamedTuple):
@@ -126,17 +129,27 @@ def _validate_limit(value, label):
 
 def _joins_sql(joins):
     sql = ""
+    params = ()
     for join in joins:
         if not isinstance(join, Join):
             raise ValueError("joins must contain Join values")
-        if join.kind not in ("INNER", "LEFT"):
+        if join.kind not in ("INNER", "LEFT", "RIGHT", "FULL"):
             raise ValueError(f"Invalid join kind: {join.kind!r}")
-        sql += (
-            f" {join.kind} JOIN {quote_ident(join.table)} ON "
-            f"{quote_ident(join.left_table)}.{quote_ident(join.left_column)} = "
-            f"{quote_ident(join.right_table)}.{quote_ident(join.right_column)}"
-        )
-    return sql
+        sql += f" {join.kind} JOIN {quote_ident(join.table)}"
+        if join.alias is not None:
+            sql += f" AS {quote_ident(join.alias)}"
+        if join.condition is not None:
+            if not isinstance(join.condition, Condition) or join.condition.has_aggregate:
+                raise ValueError("JOIN ON must be a non-aggregate Condition")
+            on_sql, on_params = join.condition.render(qualify=True)
+            sql += f" ON {on_sql}"
+            params += on_params
+        else:
+            sql += (
+                f" ON {quote_ident(join.left_table)}.{quote_ident(join.left_column)} = "
+                f"{quote_ident(join.right_table)}.{quote_ident(join.right_column)}"
+            )
+    return sql, params
 
 
 def select(
@@ -148,6 +161,8 @@ def select(
     offset: int | None = None,
     joins=(),
     distinct=False,
+    group_by=(),
+    having=None,
 ) -> Statement:
     """Build a parameterized SELECT statement."""
     if not columns:
@@ -156,8 +171,12 @@ def select(
     _validate_limit(offset, "offset")
     joined = bool(joins)
     column_sql = []
+    from .aggregates import Aggregate
+
     for column in columns:
-        if isinstance(column, ColumnRef):
+        if isinstance(column, Aggregate):
+            column_sql.append(column.render(qualify=joined))
+        elif isinstance(column, ColumnRef):
             table_sql = quote_ident(column.table)
             if joined:
                 rendered = f"{table_sql}.{quote_ident(column.name)}"
@@ -172,14 +191,30 @@ def select(
             raise ValueError("With joins, columns must be ColumnRef values")
     select_prefix = "SELECT DISTINCT" if distinct else "SELECT"
     sql = f"{select_prefix} {', '.join(column_sql)} FROM {quote_ident(table)}"
-    sql += _joins_sql(joins)
-    params = ()
+    join_sql, params = _joins_sql(joins)
+    sql += join_sql
     if where is not None:
         if not isinstance(where, Condition):
             raise TypeError("where must be a Condition")
         where_sql, where_params = where.render(qualify=joined)
         sql += f" WHERE {where_sql}"
         params += where_params
+    if group_by:
+        groups = []
+        for column in group_by:
+            if not isinstance(column, ColumnRef):
+                raise ValueError("group_by items must be ColumnRef values")
+            if joined:
+                groups.append(f"{quote_ident(column.table)}.{quote_ident(column.name)}")
+            else:
+                groups.append(quote_ident(column.name))
+        sql += " GROUP BY " + ", ".join(groups)
+    if having is not None:
+        if not isinstance(having, Condition):
+            raise TypeError("having must be a Condition")
+        having_sql, having_params = having.render(qualify=joined)
+        sql += f" HAVING {having_sql}"
+        params += having_params
     if order_by:
         order_terms = []
         for item in order_by:
@@ -187,7 +222,9 @@ def select(
                 raise ValueError("order_by items must be OrderBy values")
             if item.direction not in ("ASC", "DESC"):
                 raise ValueError("order_by direction must be ASC or DESC")
-            if joined:
+            if isinstance(item.column, Aggregate):
+                order_terms.append(f"{item.column.expression(qualify=joined)} {item.direction}")
+            elif joined:
                 if item.table is None:
                     raise ValueError("Joined ORDER BY columns need a table")
                 order_terms.append(
@@ -209,13 +246,14 @@ def count(table, where: Condition | None = None, joins=()) -> Statement:
     """Build a parameterized COUNT(*) statement."""
     sql = f"SELECT COUNT(*) FROM {quote_ident(table)}"
     joined = bool(joins)
-    sql += _joins_sql(joins)
-    params = ()
+    join_sql, params = _joins_sql(joins)
+    sql += join_sql
     if where is not None:
         if not isinstance(where, Condition):
             raise TypeError("where must be a Condition")
-        where_sql, params = where.render(qualify=joined)
+        where_sql, where_params = where.render(qualify=joined)
         sql += f" WHERE {where_sql}"
+        params += where_params
     return Statement(sql, params)
 
 

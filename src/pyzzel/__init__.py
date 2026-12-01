@@ -1,4 +1,4 @@
-__version__ = "0.0.1"
+__version__ = "1.0.0"
 
 from .core import (
     Base,
@@ -20,6 +20,8 @@ from .core import (
 )
 from .pool import connect, disconnect
 from .sql.conditions import and_, or_
+from .sql.aggregates import func
+from .core.query import alias
 
 __all__ = [
     "__version__",
@@ -43,4 +45,6 @@ __all__ = [
     "disconnect",
     "and_",
     "or_",
+    "func",
+    "alias",
 ]
